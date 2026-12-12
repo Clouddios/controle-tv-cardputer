@@ -2,3 +2,4 @@ build/
 token.txt
 .DS_Store
 ._*
+sd/firmware/*.bin

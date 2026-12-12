@@ -21,6 +21,8 @@
 #include <base64.h>
 #include <vector>
 #include "esp_sleep.h"
+#include <algorithm>
+#include "marcas_tv.h"
 
 #define IR_PIN 44
 #define TV_ADDR 0x07
@@ -37,9 +39,9 @@ const uint8_t BRILHO = 90;
 struct Botao { char c; uint8_t ir; const char* net; const char* nome; bool repete; };
 enum Modo { M_IR, M_WIFI };
 enum Tela { T_LISTA, T_CONTROLE, T_TEXTO, T_AVISO };
-enum ListaTipo { L_MENU, L_REDES, L_APPS, L_ARQS, L_SINAIS, L_AJUDA, L_TIMER };
+enum ListaTipo { L_MENU, L_REDES, L_APPS, L_ARQS, L_SINAIS, L_AJUDA, L_TIMER, L_MARCAS };
 enum Destino { D_SENHA, D_IP, D_TV };
-enum ItemMenu { MI_IR, MI_WIFI, MI_APPS, MI_DIGITAR, MI_OUTROS, MI_TIMER, MI_WEB,
+enum ItemMenu { MI_IR, MI_WIFI, MI_MARCA, MI_APPS, MI_DIGITAR, MI_OUTROS, MI_UNIVERSAL, MI_TIMER, MI_WEB,
                 MI_REDE, MI_IP, MI_PROCURAR, MI_ESQUECER, MI_AJUDA, MI_N };
 struct App { String nome, id; int tipo; };
 struct IrSinal { String nome, proto, dados; bool raw; uint32_t addr, cmd, freq; };
@@ -122,6 +124,14 @@ String avisoTitulo, avisoMsg;
 
 bool modoMouse = false;
 
+// Marca da TV no modo IR: -1 = Samsung BU8000 (tabela propria), >=0 = MARCAS_TV[i]
+int marcaTv = -1;
+String pastaAtual = "/BruceIR";
+std::vector<bool> ehPasta;
+const char* PASTA_RAIZ = "/BruceIR";
+
+String nomeMarca() { return marcaTv < 0 ? String("Samsung") : String(MARCAS_TV[marcaTv].nome); }
+
 // Energia
 unsigned long ultimaAtividade = 0;
 int nivelTela = 2;  // 2 normal, 1 escuro, 0 apagada
@@ -148,6 +158,9 @@ void ligaWifi();
 bool esperaWifi(unsigned long ms);
 void iniciaWeb();
 bool redeAtiva();
+int funcDoBotao(const Botao* b);
+const SinalFixo* sinalDaMarca(int marca, int func);
+bool enviaFixo(const SinalFixo& s);
 
 // ================= Preferencias =================
 void carregaPrefs() {
@@ -159,10 +172,13 @@ void carregaPrefs() {
   token = prefs.getString("token", "");
   modo = (Modo)prefs.getUChar("modo", M_IR);
   webAtivo = prefs.getBool("web", false);
+  marcaTv = prefs.getInt("marca", -1);
+  if (marcaTv >= N_MARCAS_TV) marcaTv = -1;
   prefs.end();
 }
 void salva(const char* k, const String& v) { prefs.begin("controletv", false); prefs.putString(k, v); prefs.end(); }
 void salvaModo() { prefs.begin("controletv", false); prefs.putUChar("modo", modo); prefs.end(); }
+void salvaMarca() { prefs.begin("controletv", false); prefs.putInt("marca", marcaTv); prefs.end(); }
 void salvaWeb() { prefs.begin("controletv", false); prefs.putBool("web", webAtivo); prefs.end(); }
 
 // ================= Energia =================
@@ -253,7 +269,8 @@ void desenhaControle() {
   bool wifi = modo == M_WIFI;
   uint16_t cor = modoMouse ? COR_MOUSE : (wifi ? COR_WIFI : COR_IR);
   tc.fillScreen(COR_FUNDO);
-  String titulo = modoMouse ? "MOUSE" : (wifi ? "WI-FI" : "IR");
+  String titulo = modoMouse ? "MOUSE" : (wifi ? "WI-FI" : "IR " + nomeMarca());
+  if (titulo.length() > 22) titulo = titulo.substring(0, 22);
   String t = textoTimer();
   if (t.length()) titulo += "  " + t;
   barraTopo(titulo, cor, wifi ? textoStatusRede() : (webAtivo ? "web" : ""));
@@ -391,9 +408,11 @@ void montaMenu() {
   auto add = [](const String& a, const String& b) { lista.itens.push_back(a); lista.dir.push_back(b); };
   add("Controle Infravermelho", modo == M_IR ? "*" : "");
   add("Controle Wi-Fi", modo == M_WIFI ? "*" : "");
+  add("Marca da TV (IR)", nomeMarca().substring(0, 14));
   add("Apps da TV", "Wi-Fi");
   add("Digitar na TV", "Wi-Fi");
   add("Outros aparelhos", "SD");
+  add("Desligar qualquer TV", "universal");
   add("Timer para desligar", timerMin ? textoTimer() : "off");
   String w = "off";
   if (webAtivo) w = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "ligando";
@@ -449,9 +468,19 @@ void abreAjuda() {
     "Ative 'Controle pelo celular'",
     "e abra http://controle.local",
     "ou o IP mostrado no menu.",
+    "--- outras TVs ---",
+    "Menu > Marca da TV: LG, TCL,",
+    "Sony, Philips/AOC, Panasonic,",
+    "Toshiba/Semp, Hisense, Roku,",
+    "Xiaomi, CCE, Sharp, TV box,",
+    "Fire TV, Apple TV, Claro TV.",
+    "Wi-Fi so funciona na Samsung.",
+    "'Desligar qualquer TV' manda",
+    "o liga/desliga de todas.",
     "--- outros aparelhos ---",
-    "Coloque arquivos .ir (Flipper)",
-    "na pasta BruceIR do cartao.",
+    "Ar, som, projetor, ventilador",
+    "e LED: pasta BruceIR do SD,",
+    "organizada por categoria.",
   };
   for (auto s : l) { lista.itens.push_back(s); lista.dir.push_back(""); }
   tela = T_LISTA;
@@ -668,13 +697,20 @@ void marca(const String& nome, uint16_t cor) {
 }
 
 void enviaBotao(const Botao* b, bool daWeb) {
-  bool viaRede = wsAutorizado && (modo == M_WIFI || daWeb);
+  bool viaRede = wsAutorizado && (modo == M_WIFI || daWeb) && marcaTv < 0;
   String origem = daWeb ? " (cel)" : "";
   if (viaRede && (b->net || b->c == 'n' || b->c == 'y')) {
     if (b->c == 'n') wsAbreApp("3201907018807", 2);
     else if (b->c == 'y') wsAbreApp("111299001912", 2);
     else wsTecla(b->net);
     marca(String(b->nome) + origem, 0x03A0);
+    return;
+  }
+  if (marcaTv >= 0) {
+    const SinalFixo* s = sinalDaMarca(marcaTv, funcDoBotao(b));
+    if (!s) { marca(String(b->nome) + ": nao tem", 0x8000); return; }
+    enviaFixo(*s);
+    marca(String(b->nome) + origem, 0x7A00);
     return;
   }
   if (b->ir == 0) { marca(String(b->nome) + " so Wi-Fi", 0x8000); return; }
@@ -704,6 +740,119 @@ void mouseClique() {
   if (!wsAutorizado) { marca("MOUSE: so Wi-Fi", 0x8000); return; }
   wsComando("{\"method\":\"ms.remote.control\",\"params\":{\"Cmd\":\"LeftClick\",\"TypeOfRemote\":\"ProcessMouseDevice\"}}");
   marca("CLIQUE", COR_MOUSE);
+}
+
+// ================= Envio IR generico =================
+std::vector<uint16_t> bufRaw;
+
+// RCA (TCL antigas): 56 kHz, 4 bits endereco + 8 bits comando + complementos
+void enviaRca(uint32_t addr, uint32_t cmd) {
+  uint32_t dados = ((addr & 0xF) << 20) | ((cmd & 0xFF) << 12) | ((~addr & 0xF) << 8) | (~cmd & 0xFF);
+  bufRaw.clear();
+  bufRaw.push_back(4000); bufRaw.push_back(4000);
+  for (int i = 23; i >= 0; i--) { bufRaw.push_back(500); bufRaw.push_back((dados >> i) & 1 ? 2000 : 1000); }
+  bufRaw.push_back(500);
+  IrSender.sendRaw(bufRaw.data(), bufRaw.size(), 56);
+  delay(8);
+  IrSender.sendRaw(bufRaw.data(), bufRaw.size(), 56);
+}
+
+// Kaseikyo (Panasonic), no formato de endereco/comando do Flipper
+void enviaKaseikyo(uint32_t addr, uint32_t cmd) {
+  uint8_t id = (addr >> 24) & 3;
+  uint16_t vendor = (addr >> 8) & 0xFFFF;
+  uint8_t g1 = (addr >> 4) & 0xF, g2 = addr & 0xF;
+  uint8_t vp = (vendor >> 8) ^ (vendor & 0xFF);
+  vp = (vp & 0xF) ^ (vp >> 4);
+  uint8_t d[6];
+  d[0] = vendor & 0xFF; d[1] = vendor >> 8;
+  d[2] = (vp & 0xF) | (g1 << 4);
+  d[3] = (g2 & 0xF) | ((cmd & 0xF) << 4);
+  d[4] = (id << 6) | ((cmd >> 4) & 0x3F);
+  d[5] = d[2] ^ d[3] ^ d[4];
+  bufRaw.clear();
+  bufRaw.push_back(3456); bufRaw.push_back(1728);
+  for (int b = 0; b < 6; b++)
+    for (int i = 0; i < 8; i++) { bufRaw.push_back(432); bufRaw.push_back((d[b] >> i) & 1 ? 1296 : 432); }
+  bufRaw.push_back(432);
+  IrSender.sendRaw(bufRaw.data(), bufRaw.size(), 37);
+}
+
+bool enviaProto(uint8_t p, uint32_t addr, uint32_t cmd, uint16_t freq, const uint16_t* raw, uint16_t rawLen) {
+  switch (p) {
+    case P_RAW:
+      if (!raw || !rawLen) return false;
+      IrSender.sendRaw(raw, rawLen, (uint8_t)((freq ? freq : 38000) / 1000));
+      return true;
+    case P_NEC: IrSender.sendNEC(addr & 0xFF, cmd & 0xFF, 0); return true;
+    case P_NECEXT: IrSender.sendNECRaw((addr & 0xFFFF) | ((cmd & 0xFFFF) << 16), 0); return true;
+    case P_SAMSUNG: IrSender.sendSamsung(addr & 0xFF, cmd & 0xFF, 0); return true;
+    case P_RC5: IrSender.sendRC5(addr & 0x1F, cmd & 0x3F, 0, true); return true;
+    case P_RC5X: IrSender.sendRC5(addr & 0x1F, (cmd & 0x3F) | 0x40, 0, true); return true;
+    case P_RC6: IrSender.sendRC6(addr & 0xFF, cmd & 0xFF, 0, true); return true;
+    case P_SIRC: IrSender.sendSony(addr, cmd & 0x7F, 2, 12); return true;
+    case P_SIRC15: IrSender.sendSony(addr, cmd & 0x7F, 2, 15); return true;
+    case P_SIRC20: IrSender.sendSony(addr, cmd & 0x7F, 2, 20); return true;
+    case P_RCA: enviaRca(addr, cmd); return true;
+    case P_KASEIKYO: enviaKaseikyo(addr, cmd); return true;
+  }
+  return false;
+}
+
+bool enviaFixo(const SinalFixo& s) { return enviaProto(s.proto, s.addr, s.cmd, s.freq, s.raw, s.rawLen); }
+
+int funcDoBotao(const Botao* b) {
+  const char* nome = b->net;
+  if (b->c == 'n') nome = "NETFLIX";
+  if (b->c == 'y') nome = "YOUTUBE";
+  if (!nome) return -1;
+  for (int i = 0; i < TV_NFUNCS; i++) if (!strcmp(TV_FUNCS[i], nome)) return i;
+  return -1;
+}
+
+const SinalFixo* sinalDaMarca(int marca, int func) {
+  if (marca < 0 || func < 0) return nullptr;
+  const MarcaTv& m = MARCAS_TV[marca];
+  for (int i = 0; i < m.n; i++) if (m.sinais[i].func == func) return &m.sinais[i];
+  return nullptr;
+}
+
+// Manda o liga/desliga de todas as marcas. Qualquer tecla cancela.
+void desligaUniversal() {
+  int total = N_POWER_UNIVERSAL + N_MARCAS_TV + 1;
+  int enviados = 0;
+  auto progresso = [&](int i) {
+    tc.fillScreen(COR_FUNDO);
+    barraTopo("DESLIGAR QUALQUER TV", COR_IR);
+    tc.setTextColor(WHITE, COR_FUNDO);
+    tc.setTextDatum(middle_center);
+    tc.drawString("Aponte para a TV", 120, 40);
+    tc.drawString(String(i) + " / " + String(total), 120, 62);
+    tc.drawRect(20, 78, 200, 12, WHITE);
+    tc.fillRect(22, 80, 196 * i / total, 8, COR_IR);
+    rodape("qualquer tecla cancela");
+    tc.pushSprite(0, 0);
+  };
+  auto cancelou = [&]() {
+    M5Cardputer.update();
+    return M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed();
+  };
+  // Samsung propria primeiro, depois as marcas embutidas, depois o banco universal
+  IrSender.sendSamsung(TV_ADDR, 0x02, 0);
+  progresso(++enviados); delay(150);
+  for (int m = 0; m < N_MARCAS_TV; m++) {
+    if (auto s = sinalDaMarca(m, 0)) enviaFixo(*s);
+    progresso(++enviados); delay(150);
+    if (cancelou()) { aviso("CANCELADO", "Parei no codigo " + String(enviados) + "."); return; }
+  }
+  for (int i = 0; i < N_POWER_UNIVERSAL; i++) {
+    enviaFixo(POWER_UNIVERSAL[i]);
+    if (i % 3 == 0) progresso(enviados + 1);
+    enviados++;
+    delay(150);
+    if (cancelou()) { aviso("CANCELADO", "Parei no codigo " + String(enviados) + "."); return; }
+  }
+  aviso("PRONTO", "Enviei " + String(enviados) + " codigos de\nliga/desliga. Se a TV nao\nrespondeu, ela nao esta\nno banco de codigos.");
 }
 
 // ================= Timer =================
@@ -810,30 +959,44 @@ uint32_t hexBytes(const String& s) {
   return v;
 }
 
-void listaArquivosIr() {
-  arquivosIr.clear();
-  if (!montaSd()) { aviso("SEM CARTAO", "Coloque o cartao SD com\narquivos .ir na pasta\nBruceIR."); return; }
-  const char* pastas[] = {"/BruceIR", "/infrared", "/IR"};
-  for (auto p : pastas) {
-    File d = SD.open(p);
-    if (!d || !d.isDirectory()) continue;
-    File f;
-    while ((f = d.openNextFile())) {
-      String n = f.name();
-      if (!f.isDirectory() && n.endsWith(".ir") && !n.startsWith(".")) arquivosIr.push_back(String(p) + "/" + n);
-      f.close();
-    }
-    d.close();
+void abrePasta(const String& caminho) {
+  if (!montaSd()) { aviso("SEM CARTAO", "Coloque o cartao SD com a\npasta BruceIR (biblioteca\nde controles)."); return; }
+  File d = SD.open(caminho);
+  if (!d || !d.isDirectory()) {
+    if (caminho == PASTA_RAIZ) { aviso("SEM BIBLIOTECA", "Nao achei a pasta BruceIR\nno cartao SD."); return; }
+    abrePasta(PASTA_RAIZ); return;
   }
-  abreLista(L_ARQS, "OUTROS APARELHOS");
-  for (auto& a : arquivosIr) {
-    String n = a.substring(a.lastIndexOf('/') + 1);
-    n.replace(".ir", "");
-    lista.itens.push_back(n); lista.dir.push_back("");
+  pastaAtual = caminho;
+  std::vector<std::pair<String, bool>> itens;
+  File f;
+  while ((f = d.openNextFile())) {
+    String n = f.name();
+    bool dir = f.isDirectory();
+    if (!n.startsWith(".") && (dir || n.endsWith(".ir"))) itens.push_back({n, dir});
+    f.close();
+  }
+  d.close();
+  std::sort(itens.begin(), itens.end(), [](const std::pair<String, bool>& a, const std::pair<String, bool>& b) {
+    if (a.second != b.second) return a.second;
+    return a.first.compareTo(b.first) < 0;
+  });
+  String titulo = caminho == PASTA_RAIZ ? String("OUTROS APARELHOS") : caminho.substring(caminho.lastIndexOf('/') + 1);
+  titulo.toUpperCase();
+  abreLista(L_ARQS, titulo);
+  arquivosIr.clear(); ehPasta.clear();
+  for (auto& it : itens) {
+    String n = it.first;
+    if (!it.second) n.replace(".ir", "");
+    lista.itens.push_back(n);
+    lista.dir.push_back(it.second ? ">" : "");
+    arquivosIr.push_back(caminho + "/" + it.first);
+    ehPasta.push_back(it.second);
   }
   tela = T_LISTA;
   desenhaLista();
 }
+
+void listaArquivosIr() { abrePasta(pastaAtual); }
 
 void carregaArquivoIr(const String& caminho) {
   sinais.clear();
@@ -876,21 +1039,28 @@ bool enviaSinal(const IrSinal& s) {
       if (j > i) buf.push_back((uint16_t)abs(d.substring(i, j).toInt()));
       i = j + 1;
     }
-    if (buf.empty()) return false;
-    IrSender.sendRaw(buf.data(), buf.size(), (uint8_t)(s.freq / 1000));
-    return true;
+    return enviaProto(P_RAW, 0, 0, s.freq, buf.data(), buf.size());
   }
-  const String& p = s.proto;
-  if (p == "NEC") IrSender.sendNEC(s.addr & 0xFF, s.cmd & 0xFF, 0);
-  else if (p == "NECext") IrSender.sendNECRaw((s.addr & 0xFFFF) | ((s.cmd & 0xFFFF) << 16), 0);
-  else if (p == "Samsung32") IrSender.sendSamsung(s.addr & 0xFF, s.cmd & 0xFF, 0);
-  else if (p == "RC5" || p == "RC5X") IrSender.sendRC5(s.addr & 0xFF, s.cmd & 0xFF, 0, true);
-  else if (p == "RC6") IrSender.sendRC6(s.addr & 0xFF, s.cmd & 0xFF, 0, true);
-  else if (p == "SIRC") IrSender.sendSony(s.addr, s.cmd & 0xFF, 2, 12);
-  else if (p == "SIRC15") IrSender.sendSony(s.addr, s.cmd & 0xFF, 2, 15);
-  else if (p == "SIRC20") IrSender.sendSony(s.addr, s.cmd & 0xFF, 2, 20);
-  else return false;
-  return true;
+  struct { const char* n; uint8_t p; } mapa[] = {
+    {"NEC", P_NEC}, {"NECext", P_NECEXT}, {"Samsung32", P_SAMSUNG}, {"RC5", P_RC5}, {"RC5X", P_RC5X},
+    {"RC6", P_RC6}, {"SIRC", P_SIRC}, {"SIRC15", P_SIRC15}, {"SIRC20", P_SIRC20}, {"RCA", P_RCA},
+    {"Kaseikyo", P_KASEIKYO},
+  };
+  for (auto& m : mapa) if (s.proto == m.n) return enviaProto(m.p, s.addr, s.cmd, 0, nullptr, 0);
+  return false;
+}
+
+void abreMarcas() {
+  abreLista(L_MARCAS, "MARCA DA TV (IR)");
+  lista.itens.push_back("Samsung (BU8000 e outras)");
+  lista.dir.push_back(marcaTv < 0 ? "*" : "");
+  for (int i = 0; i < N_MARCAS_TV; i++) {
+    lista.itens.push_back(MARCAS_TV[i].nome);
+    lista.dir.push_back(marcaTv == i ? "*" : String(MARCAS_TV[i].n) + " bt");
+  }
+  lista.sel = marcaTv + 1;
+  tela = T_LISTA;
+  desenhaLista();
 }
 
 // ================= Acoes =================
@@ -937,7 +1107,9 @@ void escolheMenu(int item) {
       if (modo != M_WIFI) { entraControle(M_WIFI); aviso("WI-FI LIGADO", "Mudei para o modo Wi-Fi.\nQuando aparecer 'TV conectada'\naperte 'd' para digitar."); break; }
       if (exigeWifiAutorizado()) abreTexto(D_TV, "DIGITAR NA TV", "");
       break;
-    case MI_OUTROS: listaArquivosIr(); break;
+    case MI_OUTROS: abrePasta(PASTA_RAIZ); break;
+    case MI_MARCA: abreMarcas(); break;
+    case MI_UNIVERSAL: desligaUniversal(); break;
     case MI_TIMER: abreTimer(); break;
     case MI_WEB:
       webAtivo = !webAtivo; salvaWeb();
@@ -998,7 +1170,11 @@ bool ehVoltar(Keyboard_Class::KeysState& st) {
 
 void voltaDaLista() {
   switch (lista.tipo) {
-    case L_SINAIS: listaArquivosIr(); break;
+    case L_SINAIS: abrePasta(pastaAtual); break;
+    case L_ARQS:
+      if (pastaAtual == PASTA_RAIZ) abreMenu();
+      else abrePasta(pastaAtual.substring(0, pastaAtual.lastIndexOf('/')));
+      break;
     case L_MENU: break;
     default: abreMenu(); break;
   }
@@ -1025,7 +1201,16 @@ void teclaLista(Keyboard_Class::KeysState& st) {
         tela = T_CONTROLE;
         marca("ABRINDO " + apps[s].nome, 0x03A0);
         return;
-      case L_ARQS: carregaArquivoIr(arquivosIr[s]); return;
+      case L_ARQS:
+        if (ehPasta[s]) abrePasta(arquivosIr[s]);
+        else carregaArquivoIr(arquivosIr[s]);
+        return;
+      case L_MARCAS:
+        marcaTv = s - 1; salvaMarca();
+        if (marcaTv >= 0 && modo == M_WIFI) { modo = M_IR; salvaModo(); }
+        entraControle(M_IR);
+        marca("MARCA: " + nomeMarca(), 0x4208);
+        return;
       case L_SINAIS: {
         bool ok = enviaSinal(sinais[s]);
         lista.dir[s] = ok ? "enviado" : "nao suportado";

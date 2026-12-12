@@ -10,6 +10,24 @@ Firmware que transforma o M5Stack Cardputer ADV num controle remoto da TV Samsun
 - Controle pelo celular: página web em `http://controle.local`
 - Outros aparelhos: lê arquivos `.ir` (formato Flipper) das pastas `BruceIR`, `infrared` ou `IR` do SD
 
+## Outras TVs e aparelhos
+- **Menu → Marca da TV (IR):** Samsung, LG, TCL, Roku TV (TCL/AOC/Philco/Semp), Sony, Philips/AOC, Panasonic,
+  Toshiba/Semp, Hisense, Xiaomi, CCE, Sharp, TV Box Android, Fire TV Stick, Mi Box, Apple TV, Claro TV — embutidas no firmware.
+- **Menu → Desligar qualquer TV:** manda o liga/desliga de todas as marcas do banco.
+- **Menu → Outros aparelhos:** navega a pasta `BruceIR` do SD (ar-condicionado, soundbars, caixas de som,
+  projetores, ventiladores, fitas LED, TV box, decodificadores, DVD/Blu-ray, consoles).
+
+Códigos do [Flipper-IRDB](https://github.com/Lucaslhm/Flipper-IRDB) (CC0). Para regenerar:
+```sh
+python3 -I tools/gera_biblioteca.py <pasta Flipper-IRDB-main>
+```
+
+## Cartão SD
+A pasta `sd/` espelha a raiz do cartão (`BruceIR/` + `firmware/`). Com o cartão no Mac:
+```sh
+tools/copia_sd.sh
+```
+
 ## Teclas
 | Tecla | Função |
 |---|---|
