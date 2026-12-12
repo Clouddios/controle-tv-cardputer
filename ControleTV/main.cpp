@@ -1363,6 +1363,14 @@ void setup() {
   menuSel = modo == M_WIFI ? MI_WIFI : MI_IR;
   if (webAtivo) ligaWifi();
   abreMenu();
+  // Mostra o motivo se o ultimo reinicio foi por problema
+  esp_reset_reason_t motivo = esp_reset_reason();
+  Serial.printf("[CTV] reset=%d bateria=%d\n", (int)motivo, bateria);
+  if (motivo == ESP_RST_BROWNOUT) {
+    aviso("BATERIA FRACA", "Reiniciou por falta de energia\n(bateria " + textoBateria() + ").\nCarregue o Cardputer ou use\no modo IR (gasta menos).");
+  } else if (motivo == ESP_RST_PANIC || motivo == ESP_RST_INT_WDT || motivo == ESP_RST_TASK_WDT || motivo == ESP_RST_WDT) {
+    aviso("REINICIOU POR ERRO", "O programa travou (codigo " + String((int)motivo) + ").\nLigue no USB e me mande o log.");
+  }
   Serial.println("[CTV] pronto");
 }
 
